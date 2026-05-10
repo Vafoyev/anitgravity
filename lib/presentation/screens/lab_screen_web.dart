@@ -1,5 +1,9 @@
+// ignore_for_file: avoid_web_libraries_in_flutter, deprecated_member_use
+
 import 'dart:async';
+import 'dart:html' as html;
 import 'dart:math';
+import 'dart:ui_web' as ui_web;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -17,12 +21,33 @@ class LabScreen extends StatefulWidget {
 }
 
 class _LabScreenState extends State<LabScreen> {
+  late final html.VideoElement _videoElement;
+  late final String _viewType;
+  html.MediaStream? _cameraStream;
   Timer? _timer;
   double _phase = 0;
+  bool _cameraStarted = false;
+  bool _useFrontCamera = true;
+  String? _cameraError;
 
   @override
   void initState() {
     super.initState();
+    _viewType = 'anti-gravity-camera-${DateTime.now().microsecondsSinceEpoch}';
+    _videoElement = html.VideoElement()
+      ..autoplay = true
+      ..muted = true
+      ..style.width = '100%'
+      ..style.height = '100%'
+      ..style.objectFit = 'cover'
+      ..style.transform = 'scaleX(-1)'
+      ..style.backgroundColor = '#000000';
+    _videoElement.setAttribute('playsinline', 'true');
+    ui_web.platformViewRegistry.registerViewFactory(
+      _viewType,
+      (int viewId) => _videoElement,
+    );
+
     _timer = Timer.periodic(const Duration(milliseconds: 700), (_) {
       _phase += 0.45;
       final lift = (sin(_phase) + 1) / 2;
@@ -43,7 +68,47 @@ class _LabScreenState extends State<LabScreen> {
   @override
   void dispose() {
     _timer?.cancel();
+    for (final track
+        in _cameraStream?.getTracks() ?? <html.MediaStreamTrack>[]) {
+      track.stop();
+    }
     super.dispose();
+  }
+
+  Future<void> _startCamera({bool? useFrontCamera}) async {
+    try {
+      final nextUseFront = useFrontCamera ?? _useFrontCamera;
+      for (final track
+          in _cameraStream?.getTracks() ?? <html.MediaStreamTrack>[]) {
+        track.stop();
+      }
+      final stream = await html.window.navigator.mediaDevices?.getUserMedia({
+        'video': {
+          'facingMode': nextUseFront ? 'user' : 'environment',
+          'width': {'ideal': 1280},
+          'height': {'ideal': 720},
+        },
+        'audio': false,
+      });
+      if (stream == null) {
+        setState(() => _cameraError = context.tr('camera_not_found'));
+        return;
+      }
+
+      _videoElement.srcObject = stream;
+      await _videoElement.play();
+
+      if (!mounted) return;
+      setState(() {
+        _cameraStream = stream;
+        _cameraStarted = true;
+        _useFrontCamera = nextUseFront;
+        _cameraError = null;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() => _cameraError = '${context.tr('camera_failed')}: $error');
+    }
   }
 
   @override
@@ -53,7 +118,19 @@ class _LabScreenState extends State<LabScreen> {
       body: Stack(
         fit: StackFit.expand,
         children: [
-          _WebLabBackground(phase: _phase),
+          _WebLabBackground(
+            phase: _phase,
+            viewType: _viewType,
+            cameraStarted: _cameraStarted,
+            cameraError: _cameraError,
+            cameraLabel: _useFrontCamera
+                ? context.tr('front_camera')
+                : context.tr('back_camera'),
+            onStartCamera: () => _startCamera(),
+            onSwitchCamera: _cameraStarted
+                ? () => _startCamera(useFrontCamera: !_useFrontCamera)
+                : null,
+          ),
           BlocBuilder<DetectionBloc, DetectionState>(
             builder: (context, state) {
               final confidence = state is DetectionRunning
@@ -90,6 +167,20 @@ class _LabScreenState extends State<LabScreen> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: 10),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: _CameraModeChip(
+                          label: _useFrontCamera
+                              ? context.tr('front_camera')
+                              : context.tr('back_camera'),
+                          onSwitch: _cameraStarted
+                              ? () => _startCamera(
+                                  useFrontCamera: !_useFrontCamera,
+                                )
+                              : null,
+                        ),
+                      ),
                       const SizedBox(height: 18),
                       _AnalyticsPanel(
                         motionDepth: state is DetectionRunning
@@ -119,9 +210,23 @@ class _LabScreenState extends State<LabScreen> {
 }
 
 class _WebLabBackground extends StatelessWidget {
-  const _WebLabBackground({required this.phase});
+  const _WebLabBackground({
+    required this.phase,
+    required this.viewType,
+    required this.cameraStarted,
+    required this.cameraLabel,
+    required this.onStartCamera,
+    this.cameraError,
+    this.onSwitchCamera,
+  });
 
   final double phase;
+  final String viewType;
+  final bool cameraStarted;
+  final String cameraLabel;
+  final String? cameraError;
+  final VoidCallback onStartCamera;
+  final VoidCallback? onSwitchCamera;
 
   @override
   Widget build(BuildContext context) {
@@ -133,23 +238,153 @@ class _WebLabBackground extends StatelessWidget {
           colors: [Color(0xFF03121C), Color(0xFF000000)],
         ),
       ),
-      child: CustomPaint(
-        painter: _WebSkeletonPainter(phase),
-        child: const SizedBox.expand(),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          AnimatedOpacity(
+            opacity: cameraStarted ? 0.78 : 0,
+            duration: const Duration(milliseconds: 350),
+            child: HtmlElementView(viewType: viewType),
+          ),
+          if (cameraStarted)
+            Positioned(
+              left: 24,
+              bottom: 112,
+              child: _CameraModeChip(
+                label: cameraLabel,
+                onSwitch: onSwitchCamera,
+              ),
+            ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.black.withValues(alpha: 0.16),
+                  Colors.black.withValues(alpha: 0.46),
+                ],
+              ),
+            ),
+          ),
+          CustomPaint(
+            painter: _WebSkeletonPainter(phase, cameraStarted: cameraStarted),
+            child: const SizedBox.expand(),
+          ),
+          if (!cameraStarted)
+            Center(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24),
+                child: GlassPanel(
+                  borderRadius: 22,
+                  glow: true,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.videocam_rounded,
+                        color: Colors.cyanAccent,
+                        size: 48,
+                      ),
+                      const SizedBox(height: 14),
+                      Text(
+                        context.tr('camera_live'),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 22,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        cameraError ?? context.tr('camera_overlay'),
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.68),
+                          fontSize: 13,
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      ElevatedButton.icon(
+                        onPressed: onStartCamera,
+                        icon: const Icon(Icons.play_arrow_rounded),
+                        label: Text(context.tr('start_camera')),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.cyanAccent,
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 12,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CameraModeChip extends StatelessWidget {
+  const _CameraModeChip({required this.label, this.onSwitch});
+
+  final String label;
+  final VoidCallback? onSwitch;
+
+  @override
+  Widget build(BuildContext context) {
+    return GlassPanel(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      borderRadius: 18,
+      glow: true,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(
+            Icons.videocam_rounded,
+            color: Colors.cyanAccent,
+            size: 16,
+          ),
+          const SizedBox(width: 8),
+          Text(
+            label,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          if (onSwitch != null) ...[
+            const SizedBox(width: 8),
+            GestureDetector(
+              onTap: onSwitch,
+              child: const Icon(
+                Icons.cameraswitch_rounded,
+                color: Colors.cyanAccent,
+                size: 18,
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
 }
 
 class _WebSkeletonPainter extends CustomPainter {
-  _WebSkeletonPainter(this.phase);
+  _WebSkeletonPainter(this.phase, {required this.cameraStarted});
 
   final double phase;
+  final bool cameraStarted;
 
   @override
   void paint(Canvas canvas, Size size) {
     final grid = Paint()
-      ..color = Colors.cyanAccent.withValues(alpha: 0.08)
+      ..color = Colors.cyanAccent.withValues(alpha: cameraStarted ? 0.1 : 0.08)
       ..strokeWidth = 1;
     for (double x = 0; x < size.width; x += 36) {
       canvas.drawLine(Offset(x, 0), Offset(x, size.height), grid);
@@ -158,12 +393,9 @@ class _WebSkeletonPainter extends CustomPainter {
       canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
     }
 
-    final center = Offset(
-      size.width / 2,
-      size.height / 2 + 20 - sin(phase) * 26,
-    );
+    final center = Offset(size.width / 2, size.height * 0.58 - sin(phase) * 22);
     final line = Paint()
-      ..color = Colors.cyanAccent
+      ..color = cameraStarted ? Colors.cyanAccent : Colors.cyanAccent
       ..strokeWidth = 4
       ..strokeCap = StrokeCap.round;
     final dot = Paint()..color = Colors.indigoAccent;
@@ -198,7 +430,8 @@ class _WebSkeletonPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _WebSkeletonPainter oldDelegate) {
-    return oldDelegate.phase != phase;
+    return oldDelegate.phase != phase ||
+        oldDelegate.cameraStarted != cameraStarted;
   }
 }
 

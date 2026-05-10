@@ -5,8 +5,10 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
+import '../../core/localization/app_localization.dart';
 import '../../core/engine/pose_detection_isolate.dart';
 import '../bloc/detection_bloc.dart';
+import '../widgets/glass_panel.dart';
 import '../widgets/skeleton_painter.dart';
 
 class LabScreen extends StatefulWidget {
@@ -19,6 +21,8 @@ class LabScreen extends StatefulWidget {
 class _LabScreenState extends State<LabScreen> {
   CameraController? _cameraController;
   late final PoseDetector _poseDetector;
+  List<CameraDescription> _cameras = [];
+  int _cameraIndex = 0;
   bool _isProcessing = false;
   String? _error;
 
@@ -31,28 +35,55 @@ class _LabScreenState extends State<LabScreen> {
 
   Future<void> _initializeCamera() async {
     try {
-      final cameras = await availableCameras();
-      if (cameras.isEmpty) {
-        setState(() => _error = 'Camera topilmadi');
+      _cameras = await availableCameras();
+      if (_cameras.isEmpty) {
+        setState(() => _error = context.tr('camera_not_found'));
         return;
       }
 
-      final controller = CameraController(
-        cameras.first,
-        ResolutionPreset.medium,
-        enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.yuv420,
+      final backIndex = _cameras.indexWhere(
+        (camera) => camera.lensDirection == CameraLensDirection.back,
       );
-
-      await controller.initialize();
-      await controller.startImageStream(_processCameraImage);
-
-      if (!mounted) return;
-      setState(() => _cameraController = controller);
+      _cameraIndex = backIndex == -1 ? 0 : backIndex;
+      await _startSelectedCamera();
     } catch (error) {
       if (!mounted) return;
-      setState(() => _error = 'Kamera ishga tushmadi: $error');
+      setState(() => _error = '${context.tr('camera_failed')}: $error');
     }
+  }
+
+  Future<void> _startSelectedCamera() async {
+    final oldController = _cameraController;
+    if (oldController != null) {
+      await oldController.stopImageStream();
+      await oldController.dispose();
+    }
+
+    final controller = CameraController(
+      _cameras[_cameraIndex],
+      ResolutionPreset.high,
+      enableAudio: false,
+      imageFormatGroup: ImageFormatGroup.yuv420,
+    );
+
+    await controller.initialize();
+    await controller.startImageStream(_processCameraImage);
+
+    if (!mounted) return;
+    setState(() {
+      _cameraController = controller;
+      _error = null;
+    });
+  }
+
+  Future<void> _switchCamera() async {
+    if (_cameras.length < 2) return;
+    HapticFeedback.selectionClick();
+    setState(() {
+      _cameraIndex = (_cameraIndex + 1) % _cameras.length;
+      _cameraController = null;
+    });
+    await _startSelectedCamera();
   }
 
   Future<void> _processCameraImage(CameraImage image) async {
@@ -170,6 +201,18 @@ class _LabScreenState extends State<LabScreen> {
         fit: StackFit.expand,
         children: [
           CameraPreview(controller),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.black.withValues(alpha: 0.08),
+                  Colors.black.withValues(alpha: 0.42),
+                ],
+              ),
+            ),
+          ),
           BlocBuilder<DetectionBloc, DetectionState>(
             builder: (context, state) {
               if (state is DetectionRunning) {
@@ -183,7 +226,14 @@ class _LabScreenState extends State<LabScreen> {
               return const SizedBox.shrink();
             },
           ),
-          const _LabOverlay(),
+          _LabOverlay(
+            cameraLabel:
+                controller.description.lensDirection ==
+                    CameraLensDirection.front
+                ? context.tr('front_camera')
+                : context.tr('back_camera'),
+            onSwitchCamera: _cameras.length > 1 ? _switchCamera : null,
+          ),
         ],
       ),
     );
@@ -191,7 +241,10 @@ class _LabScreenState extends State<LabScreen> {
 }
 
 class _LabOverlay extends StatelessWidget {
-  const _LabOverlay();
+  const _LabOverlay({required this.cameraLabel, this.onSwitchCamera});
+
+  final String cameraLabel;
+  final VoidCallback? onSwitchCamera;
 
   @override
   Widget build(BuildContext context) {
@@ -215,6 +268,77 @@ class _LabOverlay extends StatelessWidget {
                 );
               },
             ),
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerRight,
+              child: GlassPanel(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                borderRadius: 18,
+                glow: true,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.videocam_rounded,
+                      color: Colors.cyanAccent,
+                      size: 16,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      cameraLabel,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                    ),
+                    if (onSwitchCamera != null) ...[
+                      const SizedBox(width: 8),
+                      GestureDetector(
+                        onTap: onSwitchCamera,
+                        child: const Icon(
+                          Icons.cameraswitch_rounded,
+                          color: Colors.cyanAccent,
+                          size: 18,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            BlocBuilder<DetectionBloc, DetectionState>(
+              builder: (context, state) {
+                return GlassPanel(
+                  padding: const EdgeInsets.all(14),
+                  borderRadius: 18,
+                  glow: true,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _MetricBar(
+                          label: context.tr('motion_depth'),
+                          value: state is DetectionRunning
+                              ? state.motionDepth
+                              : 0,
+                        ),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: _MetricBar(
+                          label: context.tr('pose_tracking'),
+                          value: state is DetectionRunning ? 0.94 : 0,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
             const Spacer(),
             BlocBuilder<DetectionBloc, DetectionState>(
               builder: (context, state) {
@@ -230,6 +354,36 @@ class _LabOverlay extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _MetricBar extends StatelessWidget {
+  const _MetricBar({required this.label, required this.value});
+
+  final String label;
+  final double value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: const TextStyle(color: Colors.white70, fontSize: 11),
+        ),
+        const SizedBox(height: 8),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(99),
+          child: LinearProgressIndicator(
+            minHeight: 6,
+            value: value.clamp(0.0, 1.0),
+            color: Colors.cyanAccent,
+            backgroundColor: Colors.white12,
+          ),
+        ),
+      ],
     );
   }
 }
